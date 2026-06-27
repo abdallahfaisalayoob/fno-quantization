@@ -1,0 +1,76 @@
+{
+  "table_A_accuracy": [
+    [
+      "FP32 (reference)",
+      0.000847692193929106,
+      1.0,
+      "2.20",
+      "baseline"
+    ],
+    [
+      "FP16 weights+acts",
+      0.0008553979957165817,
+      1.0090903300073566,
+      "1.10",
+      "~free"
+    ],
+    [
+      "INT8 weights only",
+      0.0011085550067946315,
+      1.3077329421383606,
+      "0.55",
+      "nearly free (incl. spectral)"
+    ],
+    [
+      "INT8 full PTQ",
+      0.0034554367108891406,
+      4.076287048100534,
+      "0.55",
+      "activations cost ~4x"
+    ],
+    [
+      "INT8 full + QAT",
+      0.003273976889128486,
+      3.86222370876556,
+      "0.55",
+      "QAT barely helps"
+    ],
+    [
+      "INT8 per-channel acts",
+      0.0019875195575878024,
+      2.3446241121739315,
+      "0.55",
+      "best mitigation"
+    ]
+  ],
+  "table_B_onnx": [
+    [
+      "FP32 einsum (naive)",
+      0.0008476895357792577,
+      2.275978,
+      1.6457656966576906,
+      "natural export"
+    ],
+    [
+      "FP32 matmul (recipe)",
+      0.0008476895357792577,
+      2.276767,
+      0.7848598299900308,
+      "2x faster, free"
+    ],
+    [
+      "INT8 einsum (off-the-shelf)",
+      0.002104008182262381,
+      2.214165,
+      2.1538609500127373,
+      "no shrink, slower: FFT stays float"
+    ],
+    [
+      "INT8 matmul (recipe)",
+      0.004974132403731346,
+      0.614155,
+      1.147726246675423,
+      "3.7x smaller; speed needs INT8 HW (NPU)"
+    ]
+  ]
+}

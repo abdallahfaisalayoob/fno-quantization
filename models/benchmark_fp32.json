@@ -1,0 +1,46 @@
+{
+  "fno": [
+    {
+      "seed": 0,
+      "precision": "fp32",
+      "n_params": 549569,
+      "size_mb": 2.204957,
+      "n_threads": 4,
+      "latency_ms_mean": 1.7918803899976865,
+      "latency_ms_std": 0.13943838787910404,
+      "latency_1thread_ms_mean": 1.8296006599985049,
+      "latency_1thread_ms_std": 0.17667712036141073
+    },
+    {
+      "seed": 1,
+      "precision": "fp32",
+      "n_params": 549569,
+      "size_mb": 2.204957,
+      "n_threads": 4,
+      "latency_ms_mean": 1.872139070000003,
+      "latency_ms_std": 0.25264508228659066,
+      "latency_1thread_ms_mean": 1.9070317600119324,
+      "latency_1thread_ms_std": 0.38269756077395983
+    },
+    {
+      "seed": 2,
+      "precision": "fp32",
+      "n_params": 549569,
+      "size_mb": 2.204957,
+      "n_threads": 4,
+      "latency_ms_mean": 2.0082803500019963,
+      "latency_ms_std": 0.3000831495146072,
+      "latency_1thread_ms_mean": 1.7870764899964797,
+      "latency_1thread_ms_std": 0.11046265872533968
+    }
+  ],
+  "classical_solver": {
+    "target_accuracy": 0.0008,
+    "tuned_steps": 10,
+    "tuned_accuracy": 0.0006032908367477884,
+    "tuned_ms_per_solve": 1.2108340000622775,
+    "overresolved_steps": 2000,
+    "overresolved_accuracy": 2.42729964566967e-10,
+    "overresolved_ms_per_solve": 233.3196794999708
+  }
+}

@@ -1,0 +1,340 @@
+\documentclass[11pt]{article}
+
+% Portable preamble: only standard packages, compiles on Overleaf or any
+% local LaTeX (pdflatex). No conference style file is required.
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\graphicspath{{../figures/}{figures/}}
+\hypersetup{colorlinks=true, linkcolor=blue, citecolor=blue, urlcolor=blue}
+
+\title{\textbf{What Happens When You Shrink a Fourier Neural Operator to 8 Bits?\\
+A Careful, Honest Measurement on Burgers' Equation}}
+
+% Affiliation inferred from email/ID -- verify the department/university is correct.
+\author{Abdallah Faisal Ayoob \\
+\small Student ID 23I-6058 \\
+\small Department of Electrical Engineering \\
+\small National University of Computer and Emerging Sciences (FAST--NUCES), Islamabad \\
+\small \texttt{i236058@isb.nu.edu.pk}}
+
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A Fourier Neural Operator (FNO) is a machine-learning model that learns to solve
+a physics equation (a partial differential equation, or PDE) quickly once
+trained. Making such models small enough for cheap hardware usually means
+\emph{quantization}: storing and computing with 8-bit integers (INT8) instead of
+32-bit floating point (FP32). A 2024 paper on FNOs stated that low precision had
+``not been studied'' for this architecture, but it covered 16-bit \emph{training},
+not 8-bit \emph{inference}, and the closest prior work measured only theoretical
+operation counts, never real hardware cost. I fill that gap with a careful,
+honest measurement on the standard 1D Burgers' equation benchmark. I find that
+INT8 \emph{weights} are essentially free (even the complex Fourier weights), but
+INT8 \emph{activations} cost about $4\times$ the error, because the Fourier
+layers produce heavy-tailed activations that a single 8-bit scale rounds poorly;
+quantization-aware training barely helps. On a real CPU through ONNX Runtime,
+off-the-shelf INT8 gives the FNO no benefit at all (the FFT stays in floating
+point), but rewriting the truncated FFT as a matrix multiply unlocks a real
+$3.7\times$ model-size reduction. Throughout, I compare against a properly tuned
+classical solver and find it is competitive in speed on this small problem ---
+so the honest takeaway is about \emph{compressibility}, not raw speed.
+\end{abstract}
+
+\section{Introduction}
+
+Classical numerical solvers compute the solution of a PDE accurately but can be
+slow for hard problems. A neural operator learns the input-to-output map of a
+whole family of PDEs, so that after training it produces a solution in one fast
+forward pass instead of a long simulation~\cite{li2021fourier}. The Fourier
+Neural Operator (FNO) is the best-known such model; its trick is to do part of
+its computation in the frequency domain using the Fast Fourier Transform (FFT).
+
+If these models are to run on small, cheap, battery-powered hardware --- phones,
+microcontrollers, ``AI PC'' laptops with neural accelerators --- they need to be
+made smaller and cheaper to run. The standard tool for that is
+\emph{quantization}: using fewer bits per number. INT8 (8-bit integer)
+quantization is the workhorse, giving roughly $4\times$ smaller models and faster
+arithmetic on supporting hardware, usually with little accuracy loss for ordinary
+networks like image classifiers~\cite{jacob2018quantization,gholami2021survey}.
+
+Whether this works for an FNO is genuinely open. A 2024 paper proved approximation
+bounds for \emph{mixed-precision} FNOs and noted that low precision had not been
+studied for the architecture --- but it covered 16-bit floating-point
+\emph{training}, to save GPU memory, not 8-bit integer
+\emph{inference}~\cite{tu2024guaranteed}. The closest prior work did quantize an
+FNO with quantization-aware training, but reported only \emph{theoretical}
+floating-point operation counts (FLOPs), never measured latency or size on real
+hardware, and did not look at what INT8 does to the FFT~\cite{vandendool2023efficient}.
+
+\textbf{My contribution} is a small but previously unmeasured study: I take a
+standard small FNO, train it on the standard 1D Burgers' benchmark, and measure
+exactly what INT8 does --- accuracy, and \emph{real} size and latency on a CPU
+through ONNX Runtime --- with special attention to the FFT-based Fourier layer.
+I follow honest-benchmarking discipline~\cite{mcgreivy2024weak}: I compare against
+a properly tuned classical solver and the FP32 model, fix seeds, and report
+mean~$\pm$~standard deviation over three runs. All numbers come from scripts in
+the accompanying repository; none are hand-typed.
+
+\section{Background}
+
+\paragraph{Burgers' equation.}
+I use the 1D viscous Burgers' equation, the standard toy benchmark in this field.
+It describes a quantity $u(x,t)$ (think of it as fluid speed) on a line that
+wraps into a loop (periodic boundaries):
+\begin{equation}
+\frac{\partial u}{\partial t} + \frac{\partial}{\partial x}\!\left(\frac{u^2}{2}\right)
+= \nu \frac{\partial^2 u}{\partial x^2}, \qquad x \in (0,1),\ t \in (0,1].
+\end{equation}
+The middle term makes the fluid carry itself along (the hard, nonlinear part);
+the right term is viscosity $\nu$, which smooths sharp features. I use the
+standard setting $\nu = 0.1$ and learn the map from the starting shape $u(x,0)$
+to the shape one second later $u(x,1)$. Starting shapes are random smooth periodic
+curves drawn from the same Gaussian random field as the original FNO
+paper~\cite{li2021fourier}. At $\nu=0.1$ the solution is strongly damped, so I
+report the scale-invariant \emph{relative} $L^2$ error, exactly as the paper does.
+
+\paragraph{The FNO.}
+The model is: \emph{lift} the one-number-per-point input into 64 channels; apply
+four \emph{Fourier layers}; then \emph{project} back to one number per point. Each
+Fourier layer adds two paths: a \emph{frequency path} (FFT, keep the lowest 16
+frequencies, multiply by learned complex weights, inverse FFT) and a local
+per-point linear path. The frequency path is what makes an FNO special, and it is
+the part I watch most closely. My model has 549{,}569 parameters.
+
+\paragraph{Quantization.}
+Quantization stores numbers with fewer bits. \emph{FP16} is 16-bit floating point.
+\emph{INT8} maps real values onto 256 integers using a \emph{scale} (the size of
+one step). \emph{Post-training quantization (PTQ)} quantizes a finished model with
+no retraining; \emph{quantization-aware training (QAT)} fine-tunes the model so it
+tolerates the rounding~\cite{gholami2021survey}.
+
+\section{Method}
+
+\paragraph{Data and solver.}
+I wrote a pseudo-spectral solver from scratch (FFT-based, with an
+integrating-factor Runge--Kutta time step) and validated it against the exact
+Cole--Hopf solution of Burgers' equation: the agreement is about $7\times10^{-10}$
+relative error, so the training data is trustworthy. I generated 1000 training,
+100 validation, and 200 test pairs at 256 grid points, from one fixed seed.
+
+\paragraph{Model and training.}
+I trained the FNO from scratch in PyTorch with a relative-$L^2$ loss, three random
+seeds, normalizing inputs and outputs to a friendly scale (which also helps later
+quantization). This reproduces the original paper's Burgers accuracy.
+
+\paragraph{Quantization study.}
+To study what real tools cannot --- the FFT and the complex Fourier weights --- I
+use \emph{fake quantization}: round a tensor onto the target precision and back,
+computing in FP32. This gives exactly the numbers a real low-precision model would
+compute, while letting me switch quantization on or off for any part. Activation
+scales are computed \emph{per sample}, matching an edge device that handles one
+input at a time. I measure: FP16; INT8 weights only; full INT8 (weights and
+activations); the effect of quantizing the inverse-FFT output specifically; a
+per-channel-activation variant; an activation bit-width sweep; and QAT. Finally I
+export to ONNX and measure \emph{real} CPU latency and on-disk size with ONNX
+Runtime, for both a naive export and a deployment-friendly rewrite.
+
+\section{Experiments and Results}
+
+\paragraph{FP32 baseline and an honest speed check.}
+The FP32 model reaches a test relative-$L^2$ error of
+$0.00085 \pm 0.00005$ over three seeds, matching the original paper's
+GELU result ($\approx 0.0007$) and beating its ReLU number ($0.0018$).
+Figure~\ref{fig:pred} shows predictions sitting exactly on the truth. Following
+honest-benchmarking discipline, I also timed a properly tuned classical solver:
+to reach the \emph{same} accuracy as the FNO it needs only about 10 time steps and
+runs in $1.2$~ms, slightly \emph{faster} than the FNO's $1.9$~ms on the same CPU.
+A naive comparison against an over-resolved 2000-step solver ($233$~ms) would have
+claimed a fake $\sim$120$\times$ speed-up. \textbf{On this small 1D problem the
+FNO has no speed advantage}; the interesting question is therefore how far the FNO
+itself can be compressed.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{phase4_predictions.png}
+\caption{The trained FP32 FNO (red dashed) matches the true solution (black) on
+held-out test cases. Overall test relative-$L^2 = 0.0009$.}
+\label{fig:pred}
+\end{figure}
+
+\paragraph{What INT8 costs (accuracy).}
+Table~\ref{tab:acc} and Figure~\ref{fig:bars} summarize the controlled study.
+FP16 is essentially free. \textbf{INT8 weights are nearly free too} --- a
+$1.3\times$ error increase --- and, surprisingly, this includes the complex
+Fourier weights, which I expected to be fragile. The real cost is \textbf{INT8
+activations}: full INT8 raises the error about $4\times$ (to $0.0035$, still under
+$0.4\%$). Quantizing the inverse-FFT output specifically adds only a few percent
+on top. The activation bit-width sweep (Figure~\ref{fig:sweep}) shows a smooth
+trade-off: 8 bits is the first painful point, and about 12 bits is near-lossless.
+
+\begin{table}[t]
+\centering
+\caption{Accuracy by precision (test relative-$L^2$, mean over 3 seeds). Sizes are
+theoretical (parameters $\times$ bytes); real measured sizes are in
+Table~\ref{tab:onnx}.}
+\label{tab:acc}
+\begin{tabular}{lccl}
+\toprule
+Precision & relative-$L^2$ & $\times$ FP32 & note \\
+\midrule
+FP32 (reference)        & 0.00085 & 1.0 & baseline \\
+FP16 (weights + acts)   & 0.00086 & 1.0 & free \\
+INT8 weights only       & 0.00111 & 1.3 & nearly free (incl.\ spectral) \\
+INT8 full PTQ           & 0.00346 & 4.1 & activations are the cost \\
+INT8 full + QAT         & 0.00327 & 3.9 & QAT barely helps \\
+INT8 per-channel acts   & 0.00199 & 2.3 & best mitigation \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\linewidth]{phase5_accuracy_bars.png}
+\caption{Accuracy under each precision (log scale, mean~$\pm$~std, 3 seeds).
+Weights and FP16 are nearly free; per-sample INT8 activations cost about
+$4\times$.}
+\label{fig:bars}
+\end{figure}
+
+\paragraph{Why activations, and why the FFT is implicated.}
+The Fourier-layer activations are heavy-tailed: their largest value is about
+10--13 times their standard deviation. INT8 uses one scale per sample, set by that
+largest value, so the many ordinary-sized values are left with few effective
+levels and round poorly. Two facts confirm this is the mechanism: giving each
+feature channel its own scale (per-channel activations) cuts the error from
+$4.1\times$ to $2.3\times$; and QAT, which can only adjust weights, barely helps
+(it cannot remove information already lost in the activations). The FFT compounds
+the problem because it is a global operation: a rounding error in one activation
+is spread across the whole signal. And the FFT itself can never run in INT8 --- no
+runtime provides an 8-bit FFT --- so it must stay in floating point.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.62\linewidth]{phase5_bitwidth_sweep.png}
+\caption{Accuracy versus activation bit-width. 8-bit is the first noticeable cost;
+about 12-bit is near-lossless; below 8-bit degrades fast.}
+\label{fig:sweep}
+\end{figure}
+
+\paragraph{Real edge deployment (the surprise).}
+Exporting the FNO to ONNX and quantizing with ONNX Runtime gives the results in
+Table~\ref{tab:onnx}, measured on one CPU thread. \textbf{Off-the-shelf INT8 helps
+the FNO not at all}: the model barely shrinks and actually runs \emph{slower}. The
+reason is concrete --- the spectral path exports as \texttt{Einsum} operations,
+which the quantizer does not recognize, so the bulk of the weights stay in
+floating point while quantize/dequantize overhead is added around the small
+remaining layers. Rewriting the truncated FFT as plain matrix multiplies (which is
+exact: only 16 frequencies are kept, so the FFT is just a fixed $16\times256$
+matrix) changes everything: the quantizer now engages the spectral weights,
+delivering a real \textbf{$3.7\times$ size reduction} ($2.28 \to 0.61$~MB). As a
+bonus, the matrix-multiply form is $2\times$ faster than the einsum form even in
+FP32. INT8 still does not improve \emph{latency} on this CPU, because dynamic
+quantization adds overhead that outweighs INT8's benefit on so small a model;
+true INT8 speed-ups need hardware with fast integer units, such as a laptop's
+neural processing unit (NPU).
+
+\begin{table}[t]
+\centering
+\caption{Real ONNX Runtime deployment, 1 CPU thread (measured, mean over 3 seeds).
+The matrix-multiply recipe is what unlocks any INT8 benefit.}
+\label{tab:onnx}
+\begin{tabular}{lccc}
+\toprule
+ONNX variant & relative-$L^2$ & size (MB) & latency (ms) \\
+\midrule
+FP32, einsum (naive)        & 0.00085 & 2.28 & 1.65 \\
+FP32, matmul (recipe)       & 0.00085 & 2.28 & 0.78 \\
+INT8, einsum (off-the-shelf)& 0.00210 & 2.21 & 2.15 \\
+INT8, matmul (recipe)       & 0.00497 & 0.61 & 1.15 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion}
+
+The result that surprised me most is that the complex Fourier \emph{weights}
+quantize for free, while ordinary \emph{activations} are the bottleneck --- the
+opposite of my initial guess that the FFT weights would be the fragile part. The
+deeper lesson is that an FNO's difficulty with INT8 is not really about the FFT
+mathematics but about activation \emph{statistics}: the Fourier layers produce a
+few large outliers that a single 8-bit scale cannot serve well. This is why
+per-channel scaling helps and QAT does not.
+
+The deployment result is a useful warning for practitioners: a Fourier Neural
+Operator does not gain anything from a standard INT8 export, because its
+characteristic operation (the FFT) is invisible to the quantizer and stays in
+floating point. Writing the low-mode spectral layer as a matrix multiply is a
+simple, exact fix that makes the model genuinely compressible.
+
+\paragraph{Limitations (stated plainly).}
+This is one PDE (Burgers), one model size, and one resolution; harder PDEs, where
+classical solvers are slow, are where FNO speed actually matters and where these
+conclusions should be re-tested. My controlled accuracy numbers use fake
+quantization (faithful to real INT8 arithmetic, but computed in FP32). My latency
+is measured on a cloud CPU and on one thread; I did not measure on a real neural
+accelerator, so the INT8 \emph{speed} question is left open --- the NPU on a modern
+laptop is the natural place to settle it. I used basic dynamic INT8; more advanced
+schemes (learned clipping of the activation outliers) might recover more accuracy.
+
+\section{Conclusion and Future Work}
+
+I measured, for the first time on real hardware, what INT8 quantization does to a
+Fourier Neural Operator. INT8 weights are free; INT8 activations cost about
+$4\times$ accuracy because the Fourier layers are heavy-tailed; QAT barely helps;
+and standard INT8 export gives no benefit unless the FFT is rewritten as a matrix
+multiply, which then yields a real $3.7\times$ size reduction. The honest framing
+is compressibility, not speed: on this small problem a tuned classical solver is
+already competitive. Future work: run the matrix-multiply INT8 model on a real NPU
+to measure true latency; test outlier-aware quantization of the activations; and
+repeat the study on a harder PDE where the FNO's speed advantage is real.
+
+\paragraph{Reproducibility.}
+All code, fixed seeds, exact commands, and a decision log are in the accompanying
+repository; every number and figure here is regenerated by a script.
+
+\begin{thebibliography}{9}
+\small
+\bibitem{li2021fourier}
+Z.\ Li, N.\ Kovachki, K.\ Azizzadenesheli, B.\ Liu, K.\ Bhattacharya, A.\ Stuart,
+A.\ Anandkumar.
+\emph{Fourier Neural Operator for Parametric Partial Differential Equations}.
+ICLR 2021. arXiv:2010.08895.
+
+\bibitem{tu2024guaranteed}
+R.\ Tu, C.\ White, J.\ Kossaifi, B.\ Bonev, N.\ Kovachki, G.\ Pekhimenko,
+K.\ Azizzadenesheli, A.\ Anandkumar.
+\emph{Guaranteed Approximation Bounds for Mixed-Precision Neural Operators}.
+ICLR 2024. arXiv:2307.15034.
+
+\bibitem{vandendool2023efficient}
+W.\ van den Dool, T.\ Blankevoort, M.\ Welling, Y.\ M.\ Asano.
+\emph{Efficient Neural PDE-Solvers using Quantization Aware Training}.
+ICCV Workshops 2023. arXiv:2308.07350.
+
+\bibitem{gholami2021survey}
+A.\ Gholami, S.\ Kim, Z.\ Dong, Z.\ Yao, M.\ W.\ Mahoney, K.\ Keutzer.
+\emph{A Survey of Quantization Methods for Efficient Neural Network Inference}.
+arXiv:2103.13630, 2021.
+
+\bibitem{jacob2018quantization}
+B.\ Jacob, S.\ Kligys, B.\ Chen, M.\ Zhu, M.\ Tang, A.\ Howard, H.\ Adam,
+D.\ Kalenichenko.
+\emph{Quantization and Training of Neural Networks for Efficient
+Integer-Arithmetic-Only Inference}. CVPR 2018. arXiv:1712.05877.
+
+\bibitem{mcgreivy2024weak}
+N.\ McGreivy, A.\ Hakim.
+\emph{Weak baselines and reporting biases lead to overoptimism in machine learning
+for fluid-related partial differential equations}.
+Nature Machine Intelligence, 2024.
+
+\end{thebibliography}
+
+\end{document}

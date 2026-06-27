@@ -1,0 +1,9 @@
+# Exact versions used to produce every result in this repo.
+# Install with:  python3 -m pip install -r requirements.txt
+# (PyTorch is the CPU-only build; this project needs no GPU.)
+numpy==2.4.6
+scipy==1.17.1
+matplotlib==3.11.0
+torch==2.12.1
+# Added in Phase 5 (quantization / edge export):
+# onnx, onnxruntime

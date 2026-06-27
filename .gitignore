@@ -1,0 +1,9 @@
+# Regenerable dataset (recreate with src/generate_data.py + fixed seed)
+data/*.npz
+
+# Regenerable ONNX exports
+models/*.onnx
+
+# Python caches
+**/__pycache__/
+*.pyc
